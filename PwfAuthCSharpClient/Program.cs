@@ -1,361 +1,176 @@
-using System;
-using System.Collections.Generic;
-using System.Net;
-using System.Net.Http;
+﻿using System;
+using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using PWFAuth;
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  PWF Auth — C# / .NET Framework 4.8.1 console example, built on the official
-//  PWFAuth NuGet package (it targets netstandard2.0, so it runs on .NET Framework).
-//
-//  The same run as the VB.NET console example:
-//    0) App info        GetAppInfoAsync          GET  /api/app/info.php
-//    1) Check key       CheckKeyAsync            POST /api/auth/check-key.php
-//    2) Login           LoginAsync               POST /api/auth/login.php
-//                       (key bound to another PC? ResetHardwareIdAsync moves it here)
-//    3) Heartbeat       HeartbeatAsync           POST /api/auth/heartbeat.php
-//    4) Variables       Get/Set/GetVariablesAsync POST /api/auth/var.php
-//    5) Logout          LogoutAsync              POST /api/auth/logout.php
-//    6) Free trial      CreateTrialAsync         POST /api/auth/trial.php
-//    7) Accounts        RegisterAccountAsync, AccountLoginAsync
-//                       (or RegisterAccountWithKeyAsync when the app wants a key at sign-up)
-//    8) Redeem a key    RedeemKeyAsync            (needs a spare, unused key)
-//    9) New password    ChangeAccountPasswordAsync
-//
-//  https://pwfauth.com   ·   API reference: https://pwfauth.com/api-reference
-//  Package: https://www.nuget.org/packages/PWFAuth
-// ═══════════════════════════════════════════════════════════════════════════
-namespace PwfAuthCSharpClient
+internal static class Program
 {
-    internal static class Program
+    static string Read(string label, bool hidden = false)
     {
-        // Get your App Secret from the dashboard: Applications → your app → App Settings.
-        // NEVER commit your real secret. Configure DefaultAppSecret before distribution.
-        private const string DefaultAppSecret = "";
-        private const string DefaultBaseUrl = "https://pwfauth.com";
-
-        private static int Main(string[] args)
+        Console.Write(label + ": ");
+        if (!hidden || Console.IsInputRedirected) return Console.ReadLine() ?? "";
+        var text = new StringBuilder();
+        while (true)
         {
-            // .NET Framework: make sure TLS 1.2 is enabled (Cloudflare rejects older).
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-            return RunAsync(args).GetAwaiter().GetResult();
+            var k = Console.ReadKey(true);
+            if (k.Key == ConsoleKey.Enter) { Console.WriteLine(); return text.ToString(); }
+            if (k.Key == ConsoleKey.Backspace && text.Length > 0) text.Length--;
+            if (!char.IsControl(k.KeyChar)) text.Append(k.KeyChar);
         }
+    }
 
-        private static async Task<int> RunAsync(string[] args)
+    static bool Confirm(string warning) => Read(warning + " Type YES to confirm") == "YES";
+
+    static string Reason(string code)
+    {
+        switch (code)
         {
-            Console.OutputEncoding = Encoding.UTF8;
-            Console.WriteLine("PWF Auth — C# / .NET Framework 4.8.1 client demo (PWFAuth package)   ·   https://pwfauth.com");
-            Console.WriteLine();
+            case "CLIENT_TOO_OLD": return "Install the latest build.";
+            case "NETWORK_LOST": return "Session lost. Check your connection.";
+            case "CLOCK_SKEW": return "Check your system clock.";
+            case "NOT_FOUND": return "Check the file name and your access to it.";
+            default: return Regex.IsMatch(code ?? "", @"\A[A-Z_]{2,40}\z") ? code.Replace('_',' ') : "Request refused";
+        }
+    }
 
-            string baseUrl = DefaultBaseUrl;
+    static bool Report(PwfResponse reply)
+    {
+        Console.WriteLine(reply == null ? "No reply." : reply.Success ? "Done." : Reason(reply.ErrorCode));
+        return reply != null && reply.Success;
+    }
 
-            string appSecret = DefaultAppSecret;
-            if (string.IsNullOrWhiteSpace(appSecret))
+    static void Help()
+    {
+        Console.WriteLine("PWF Auth   /   C# console 2.2.0   /   SDK 1.11.1");
+        Console.WriteLine("Customer portal    https://pwfauth.com/customer");
+        Console.WriteLine("  info    check    key    account    register    trial    move");
+        Console.WriteLine("  redeem    password    heartbeat    variables    add-ons    unlock");
+        Console.WriteLine("  file    logout    help    quit");
+        Console.WriteLine("Use a test app. Signing in may link this device.");
+    }
+
+    static async Task Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        Help();
+        if (args.Length != 0) return;
+        var secret = Environment.GetEnvironmentVariable("PWFAUTH_SECRET") ?? Read("App secret", true);
+        if (!Regex.IsMatch(secret.Trim(), @"\A[0-9a-fA-F]{64}\z"))
+        { Console.WriteLine("Enter the 64 hexadecimal characters from App settings."); Environment.ExitCode = 1; return; }
+        using (var client = new PwfClient(secret.Trim()))
+        {
+            client.SessionEnded += (s,e) => Console.WriteLine("\nSigned out. " + Reason(e.ErrorCode));
+            client.AddonsChanged += (s,e) => Console.WriteLine("\nAdd-ons changed. Use add-ons to refresh.");
+            while (true)
             {
-                Console.WriteLine("!  Set DefaultAppSecret in Program.cs first.");
-                return 1;
+                string cmd = Read(client.IsSignedIn ? "Signed in" : "Signed out").Trim().ToLowerInvariant();
+                if (cmd == "quit" || cmd == "") break;
+                try { await Run(client, cmd); }
+                catch (PwfRefusedException ex) { Console.WriteLine(Reason(ex.ErrorCode)); }
+                catch (PwfSecurityException) { Console.WriteLine("Reply or file verification failed."); }
+                catch (PwfCryptoException) { Console.WriteLine("Encrypted reply refused. Check the app secret."); }
+                catch (PwfHardwareIdException) { Console.WriteLine("No stable device ID on this PC."); }
+                catch (IOException) { Console.WriteLine("Choose a new, writable file path."); }
+                catch (Exception) { Console.WriteLine("Request failed. Check your input, permissions and connection."); }
             }
+            try { if (client.IsSignedIn) await client.LogoutAsync(); }
+            catch (Exception) { Console.WriteLine("Signed out locally. The server session will time out."); }
+        }
+    }
 
-            string licenseKey = args.Length > 0 ? args[0] : null;
-            if (string.IsNullOrWhiteSpace(licenseKey))
-            {
-                Console.Write("Enter license key: ");
-                licenseKey = Console.ReadLine();
-            }
-            if (string.IsNullOrWhiteSpace(licenseKey)) { Console.WriteLine("No key entered."); return 1; }
-            licenseKey = licenseKey.Trim();
-
-            // Optional: an UNUSED key for section 8. It is used up there (its time moves
-            // onto the demo account), so never pass the key you use every day.
-            string spareKey = (args.Length > 1 ? args[1] : Environment.GetEnvironmentVariable("PWF_SPARE_KEY")) ?? "";
-            spareKey = spareKey.Trim();
-
-            // One client for the whole app: it holds the session and its own HttpClient.
-            using (var client = new PwfClient(new PwfClientOptions { AppSecret = appSecret.Trim(), BaseUrl = baseUrl.Trim() }))
-            {
-                try
+    static async Task Run(PwfClient client, string cmd)
+    {
+        switch (cmd)
+        {
+            case "help": Help(); break;
+            case "info":
+                var info = await client.GetAppInfoAsync();
+                if (Report(info) && info.TryGetProperty("app", out var app))
+                    Console.WriteLine(app.GetProperty("name").GetString() + "  " + app.GetProperty("version").GetString());
+                break;
+            case "check":
+                var check = await client.CheckKeyAsync(Read("License key", true));
+                if (Report(check)) Console.WriteLine(check.GetBoolean("valid",false) ? "Valid" : "Invalid");
+                break;
+            case "key":
+            case "account":
+            case "trial":
+                if (client.IsSignedIn) { Console.WriteLine("Log out first."); break; }
+                PwfResponse login;
+                if (cmd == "account") login = await client.AccountLoginAsync(Read("Username"),Read("Password",true));
+                else if (cmd == "trial")
                 {
-                    // 0) APP INFO — public branding + current version + download URL.
-                    Section("0) App info");
-                    PwfResponse info = await client.GetAppInfoAsync();
-                    if (info.Success)
-                    {
-                        Ok("App: " + Str(info, "app", "name") + "   v" + Str(info, "app", "version"));
-                        if (Str(info, "app", "download_url") != "") Detail("Download", Str(info, "app", "download_url"));
-                    }
-                    else Fail("App info", info);
-
-                    // 1) CHECK KEY — read-only status. No session, no device seat used.
-                    Section("1) Check key");
-                    PwfResponse chk = await client.CheckKeyAsync(licenseKey);
-                    if (chk.Success && chk.GetBoolean("valid", false))
-                        Ok("Valid — status " + Str(chk, "key", "status") + ", " + ExpiryText(chk, "key"));
-                    else if (chk.Success)
-                        Fail("Not valid", "status " + Str(chk, "key", "status"));     // banned, paused, expired…
-                    else
-                        Fail("Rejected", chk);
-
-                    // 2) LOGIN — binds the key to this PC (its hardware id) and opens a session.
-                    Section("2) Login");
-                    Detail("HWID", client.HardwareId);
-                    PwfResponse login = await client.LoginAsync(licenseKey);
-                    if (!login.Success) Fail("Login", login);
-
-                    // The key is bound to another PC: let the customer move it here
-                    // themselves. A reset unbinds every device of the key and starts the
-                    // app's cooldown (12 h by default), so always ask first.
-                    if (!login.Success && BoundElsewhere(login)
-                        && Ask("     This key is bound to another computer. Move it to this one? [y/N] "))
-                    {
-                        PwfResponse moved = await client.ResetHardwareIdAsync(licenseKey, "Moved with the C# console example");
-                        if (moved.Success)
-                        {
-                            Ok(moved.Message);
-                            login = await client.LoginAsync(licenseKey);
-                            if (!login.Success) Fail("Login", login);
-                        }
-                        else Fail("Move license", moved);
-                    }
-
-                    if (login.Success)
-                    {
-                        Ok("Logged in — session " + client.SessionId);
-                        Detail("Expires", NotEmpty(Str(login, "user", "expires_at"), "never"));
-                        Detail("Heartbeat", "every " + client.HeartbeatIntervalSeconds + "s");
-                        if (Str(login, "seller", "name") != "") Detail("Sold by", Str(login, "seller", "name"));
-                        string features = EnabledFeatures(login);
-                        if (features != "") Detail("Features", features);
-
-                        // 3) HEARTBEAT — one beat by hand, to show the call. A real app calls
-                        //    client.StartHeartbeat() once after login instead: it beats in the
-                        //    background and raises SessionEnded when the key is banned, paused,
-                        //    expired or reset (the VB WinForms example shows it).
-                        Section("3) Heartbeat");
-                        PwfResponse hb = await client.HeartbeatAsync();
-                        if (hb.Success) Ok("Session alive"); else Fail("Session ended", hb);
-
-                        // 4) USER VARIABLES — small values kept on the server for this key
-                        //    (settings, progress, flags). They follow the key to another PC, and
-                        //    you see and edit them in your panel: Licences → the key → Variables.
-                        //    The demo counts its own runs in "demo_runs". A refusal (no session,
-                        //    a bad name, the limit of 50) throws PwfRefusedException.
-                        Section("4) User variables");
-                        try
-                        {
-                            int runs;
-                            if (!int.TryParse(await client.GetVariableAsync("demo_runs"), out runs)) runs = 0;
-                            runs++;
-                            await client.SetVariableAsync("demo_runs", runs.ToString());
-                            Ok("This key has run the demo " + runs + (runs == 1 ? " time" : " times") + " (kept on the server as demo_runs)");
-                            foreach (KeyValuePair<string, string> variable in await client.GetVariablesAsync())
-                                Detail(variable.Key, variable.Value);
-                        }
-                        catch (PwfRefusedException ex)
-                        {
-                            Fail("User variables", ex.Message + "  (" + ex.ErrorCode + ")");
-                        }
-
-                        // 5) LOGOUT — ends the session. The key stays bound to this PC.
-                        Section("5) Logout");
-                        PwfResponse lo = await client.LogoutAsync();
-                        if (lo != null && lo.Success) Ok("Logged out"); else Fail("Logout", lo);
-                    }
-
-                    // 6) FREE TRIAL — a trial key bound to this PC (if the app allows trials).
-                    Section("6) Free trial");
-                    PwfResponse trial = await client.CreateTrialAsync();
-                    if (trial.Success) Ok("Trial key " + Str(trial, "trial_key") + "  (expires " + Str(trial, "expires_at") + ")");
-                    else Fail("Trial", trial);
-
-                    // 7) END-USER ACCOUNTS — username/password sign-in, next to license keys.
-                    Section("7) Accounts");
-                    string demoUser = "demo_" + DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    const string pass1 = "DemoPass!123456";
-                    const string pass2 = "DemoPass!654321";
-                    Console.WriteLine("     (creates a throwaway account: " + demoUser + ")");
-                    PwfResponse reg = await client.RegisterAccountAsync(demoUser, pass1, demoUser + "@example.com");
-                    if (reg.Success)
-                        Ok("Registered");
-                    else if (reg.ErrorCode == PwfErrorCodes.KeyRequired && spareKey != "")
-                    {
-                        // The app turned on "Sign-up needs a license key": the new account
-                        // takes the key's time and device limit, and the key is used up.
-                        Detail("Note", "this app wants a license key at sign-up");
-                        reg = await client.RegisterAccountWithKeyAsync(demoUser, pass1, spareKey, demoUser + "@example.com");
-                        if (reg.Success)
-                        {
-                            Ok("Registered with key " + spareKey + " — " + NotEmpty(Str(reg, "user", "days_remaining"), "lifetime") + " days");
-                            spareKey = "";
-                        }
-                        else Fail("Register with key", reg);
-                    }
-                    else
-                    {
-                        Fail("Register", reg);
-                        if (reg.ErrorCode == PwfErrorCodes.KeyRequired)
-                            Detail("Note", "this app wants a license key at sign-up — pass an unused one as the 2nd argument");
-                    }
-
-                    if (reg.Success)
-                    {
-                        PwfResponse acc = await client.AccountLoginAsync(demoUser, pass1);
-                        if (acc.Success) Ok("Account login — session " + client.SessionId); else Fail("Account login", acc);
-
-                        // 8) KEYS ON ACCOUNTS — a customer buys a key and adds its time to
-                        //    their account. Through the signed-in session: no password needed.
-                        Section("8) Redeem a key onto the account");
-                        if (spareKey == "")
-                        {
-                            Console.WriteLine("     Skipped — pass an unused key as the 2nd argument (or PWF_SPARE_KEY).");
-                            Console.WriteLine("     That key is used up: its time moves onto the demo account.");
-                        }
-                        else if (!acc.Success)
-                            Console.WriteLine("     Skipped — the account is not signed in.");
-                        else
-                        {
-                            PwfResponse rd = await client.RedeemKeyAsync(spareKey);
-                            if (rd.Success)
-                                Ok("Redeemed " + spareKey + " — +" + NotEmpty(Str(rd, "days_added"), "0") + " days, expires "
-                                   + NotEmpty(Str(rd, "expires_at"), "never"));
-                            else Fail("Redeem", rd);
-                        }
-
-                        // 9) CHANGE PASSWORD — also signs the account out on every device,
-                        //    this one included, so it comes last.
-                        Section("9) Change the account password");
-                        PwfResponse cp = await client.ChangeAccountPasswordAsync(demoUser, pass1, pass2);
-                        if (cp.Success) Ok("Password changed — every session of the account was signed out"); else Fail("Change password", cp);
-                        if (client.IsSignedIn) await client.LogoutAsync();   // clears the local session too
-                    }
-
-                    Console.WriteLine();
-                    Console.WriteLine("Done — every client feature exercised.");
-                    return 0;
+                    if (!Confirm("Use this device’s trial and sign in?")) break;
+                    var trial = await client.CreateTrialAsync();
+                    if (!Report(trial)) break;
+                    login = await client.LoginAsync(trial.GetString("trial_key"));
                 }
-                catch (PwfHttpException ex) when (ex.StatusCode == 401)
+                else login = await client.LoginAsync(Read("License key",true));
+                if (!Report(login)) break;
+                if (!client.IsSignedIn) throw new PwfSecurityException("Missing session");
+                client.StartHeartbeat();
+                Console.WriteLine("Heartbeat every " + client.HeartbeatIntervalSeconds + "s");
+                if (Regex.IsMatch(client.SupportId ?? "", @"\A[0-9]{8}\z")) Console.WriteLine("Support ID   " + client.SupportId);
+                if (login.TryGetProperty("user", out var user))
+                    Console.WriteLine("Expires   " + (user.GetProperty("expires_at").GetString() ?? "Lifetime"));
+                break;
+            case "move":
+                if (client.IsSignedIn) { Console.WriteLine("Log out first."); break; }
+                if (Confirm("Unlink all devices on this license? A cooldown applies."))
+                    if (Report(await client.ResetHardwareIdAsync(Read("License key",true)))) Console.WriteLine("Use key to sign in on this PC.");
+                break;
+            case "register":
+                var name = Read("Username");
+                var pass = Read("Password",true);
+                var email = Read("Email");
+                var spare = Read("Optional unused key (consumed on registration)",true);
+                if (Confirm("Create this customer account?"))
+                    Report(spare == "" ? await client.RegisterAccountAsync(name,pass,email)
+                        : await client.RegisterAccountWithKeyAsync(name,pass,spare,email));
+                break;
+            case "redeem":
+                if (Confirm("Use up a key and add its time to an account?"))
+                    Report(await client.RedeemKeyAsync(Read("Username"),Read("Password",true),Read("Unused key",true)));
+                break;
+            case "password":
+                if (Confirm("Change the password and sign out all account sessions?"))
+                    Report(await client.ChangeAccountPasswordAsync(Read("Username"),Read("Current password",true),Read("New password",true)));
+                break;
+            default:
+                if (!client.IsSignedIn) { Console.WriteLine("Sign in first or type help."); break; }
+                switch (cmd)
                 {
-                    Fail("Server error", "the App Secret was refused (HTTP 401) — copy it again from App Settings");
-                    return 3;
+                    case "heartbeat": Report(await client.HeartbeatAsync()); break;
+                    case "variables":
+                        int.TryParse(await client.GetVariableAsync("demo_runs"), out int runs);
+                        if (runs < 0 || runs == int.MaxValue) runs = 0;
+                        await client.SetVariableAsync("demo_runs", (runs + 1).ToString());
+                        Console.WriteLine("demo_runs updated. Variable count   " + (await client.GetVariablesAsync()).Count);
+                        break;
+                    case "add-ons":
+                        var items = await client.GetAddonsAsync();
+                        Console.WriteLine("Active add-ons   " + items.Count);
+                        foreach (var item in items) Console.WriteLine(item.Name + "   /   " + item.Code);
+                        break;
+                    case "unlock":
+                        if (Confirm("Redeem an add-on key?"))
+                            Console.WriteLine((await client.RedeemAddonAsync(Read("Add-on key",true))).Name);
+                        break;
+                    case "file":
+                        var data = await client.GetResourceAsync(Read("Resource name"));
+                        string path = Read("New local path (blank to cancel)");
+                        if (path.Length == 0 || !client.IsSignedIn) break;
+                        using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+                            stream.Write(data, 0, data.Length);
+                        Console.WriteLine("Verified file saved.");
+                        break;
+                    case "logout": Report(await client.LogoutAsync()); break;
+                    default: Help(); break;
                 }
-                catch (PwfException ex)
-                {
-                    // PwfHttpException: no usable reply. PwfCryptoException: an encrypted
-                    // reply failed verification. PwfSecurityException: an unencrypted
-                    // "success" — something other than the license server answered.
-                    Fail("Server error", ex.Message);
-                    return 3;
-                }
-                catch (HttpRequestException ex)
-                {
-                    // No connection at all: offline, DNS, firewall, proxy or TLS.
-                    Fail("Cannot reach " + baseUrl, ex.InnerException != null ? ex.InnerException.Message : ex.Message);
-                    return 3;
-                }
-            }
-        }
-
-        // ── Reading replies ────────────────────────────────────────────────
-
-        // A value from the reply, following nested objects: Str(r, "app", "name").
-        // Returns "" when the path is missing or null.
-        private static string Str(PwfResponse r, params string[] path)
-        {
-            if (r == null) return "";
-            JsonElement el = r.Root;
-            foreach (string part in path)
-            {
-                JsonElement child;
-                if (el.ValueKind != JsonValueKind.Object || !el.TryGetProperty(part, out child)) return "";
-                el = child;
-            }
-            switch (el.ValueKind)
-            {
-                case JsonValueKind.String: return el.GetString();
-                case JsonValueKind.Number:
-                case JsonValueKind.True:
-                case JsonValueKind.False: return el.GetRawText();
-                default: return "";
-            }
-        }
-
-        // The feature flags that are ON, e.g. "pro, export".
-        private static string EnabledFeatures(PwfResponse r)
-        {
-            var names = new List<string>();
-            JsonElement fe;
-            if (r.TryGetProperty("features", out fe) && fe.ValueKind == JsonValueKind.Object)
-                foreach (JsonProperty p in fe.EnumerateObject())
-                    if (p.Value.ValueKind == JsonValueKind.True) names.Add(p.Name);
-            return string.Join(", ", names);
-        }
-
-        // "expires 2026-11-03T…", or why there is no date yet.
-        private static string ExpiryText(PwfResponse r, string obj)
-        {
-            string exp = Str(r, obj, "expires_at");
-            if (exp != "") return "expires " + exp;
-            if (Str(r, obj, "status") == "unused") return "the time starts at the first login";
-            return "never expires";
-        }
-
-        private static bool BoundElsewhere(PwfResponse r)
-        {
-            return r.ErrorCode == PwfErrorCodes.HwidMismatch || r.ErrorCode == PwfErrorCodes.DeviceLimit;
-        }
-
-        private static string NotEmpty(string value, string fallback)
-        {
-            return string.IsNullOrEmpty(value) ? fallback : value;
-        }
-
-        private static bool Ask(string question)
-        {
-            Console.Write(question);
-            string answer = Console.ReadLine();
-            if (answer == null) { Console.WriteLine(); return false; }
-            if (Console.IsInputRedirected) Console.WriteLine(answer);   // piped answers are not echoed
-            answer = answer.Trim().ToLowerInvariant();
-            return answer == "y" || answer == "yes";
-        }
-
-        // ── Output ─────────────────────────────────────────────────────────
-
-        private static void Section(string title)
-        {
-            Console.WriteLine();
-            Console.ForegroundColor = ConsoleColor.Cyan;
-            Console.WriteLine(title);
-            Console.ResetColor();
-        }
-
-        private static void Ok(string msg)
-        {
-            Console.ForegroundColor = ConsoleColor.Green;
-            Console.WriteLine("  [OK] " + msg);
-            Console.ResetColor();
-        }
-
-        private static void Fail(string title, PwfResponse r)
-        {
-            if (r == null) { Fail(title, "no reply"); return; }
-            string text = NotEmpty(r.Message, "unknown error");
-            if (!string.IsNullOrEmpty(r.ErrorCode)) text += "  (" + r.ErrorCode + ")";
-            Fail(title, text);
-        }
-
-        private static void Fail(string title, string message)
-        {
-            Console.ForegroundColor = ConsoleColor.Red;
-            Console.WriteLine("  [!!] " + title + ": " + message);
-            Console.ResetColor();
-        }
-
-        private static void Detail(string label, string value)
-        {
-            Console.WriteLine("     " + label + ": " + value);
+                break;
         }
     }
 }

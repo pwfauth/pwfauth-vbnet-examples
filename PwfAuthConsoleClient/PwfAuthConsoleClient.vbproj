@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <Version>2.2.0</Version>
     <OutputType>Exe</OutputType>
     <RootNamespace>PwfAuthConsoleClient</RootNamespace>
     <TargetFramework>net8.0</TargetFramework>
@@ -8,7 +9,7 @@
 
   <ItemGroup>
     <!-- The official PWF Auth client: https://www.nuget.org/packages/PWFAuth -->
-    <PackageReference Include="PWFAuth" Version="1.7.0" />
+    <PackageReference Include="PWFAuth" Version="[1.11.1]" />
   </ItemGroup>
 
 </Project>

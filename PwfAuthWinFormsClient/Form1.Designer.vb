@@ -1,4 +1,4 @@
-<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()>
+﻿<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()>
 Partial Class Form1
     Inherits System.Windows.Forms.Form
 
@@ -29,7 +29,7 @@ Partial Class Form1
         Me.lblBaseUrl = New System.Windows.Forms.Label()
         Me.txtBaseUrl = New System.Windows.Forms.TextBox()
         Me.lblHwid = New System.Windows.Forms.Label()
-        Me.tabs = New System.Windows.Forms.TabControl()
+        Me.tabs = New ExplorerTabs()
         Me.tabActivation = New System.Windows.Forms.TabPage()
         Me.lblKey = New System.Windows.Forms.Label()
         Me.txtKey = New System.Windows.Forms.TextBox()
@@ -235,7 +235,7 @@ Partial Class Form1
         Me.btnLogin.Name = "btnLogin"
         Me.btnLogin.Size = New System.Drawing.Size(190, 32)
         Me.btnLogin.TabIndex = 3
-        Me.btnLogin.Text = "Login (bind HWID)"
+        Me.btnLogin.Text = "Sign in on this PC"
         Me.btnLogin.UseVisualStyleBackColor = False
         '
         'btnHeartbeat
@@ -265,7 +265,7 @@ Partial Class Form1
         Me.lblSession.Name = "lblSession"
         Me.lblSession.Size = New System.Drawing.Size(600, 90)
         Me.lblSession.TabIndex = 6
-        Me.lblSession.Text = "No session yet — Check a key, then Login to open one."
+        Me.lblSession.Text = "Signed out. Check a key or sign in to start a session."
         '
         'lblActNote
         '
@@ -274,7 +274,7 @@ Partial Class Form1
         Me.lblActNote.Name = "lblActNote"
         Me.lblActNote.Size = New System.Drawing.Size(600, 66)
         Me.lblActNote.TabIndex = 7
-        Me.lblActNote.Text = "Login starts the background heartbeat (StartHeartbeat). Ban or pause the key in your dashboard " &
+        Me.lblActNote.Text = "Signing in starts the background heartbeat. Ban or pause the key in your dashboard " &
             "and this window is signed out within one beat. Check key reads the status without using a device seat."
         '
         'tabTrial
@@ -586,7 +586,7 @@ Partial Class Form1
         Me.lblAccTip.Name = "lblAccTip"
         Me.lblAccTip.Size = New System.Drawing.Size(290, 15)
         Me.lblAccTip.TabIndex = 17
-        Me.lblAccTip.Text = "Tip: leave Username blank for a demo account."
+        Me.lblAccTip.Text = "Choose your own username and password."
         '
         'tabAppInfo
         '

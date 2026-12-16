@@ -1,4 +1,4 @@
-Imports System
+﻿Imports System
 Imports System.Collections.Generic
 Imports System.Drawing
 Imports System.Net.Http
@@ -26,28 +26,21 @@ Imports PWFAuth
 Partial Public Class Form1
 
     ' ── Configuration ──────────────────────────────────────────────────────
-    ' Get your App Secret from the dashboard: Applications → your app → App Settings.
-    ' NEVER commit your real secret. Configure DefaultAppSecret before distribution.
-    Private Const DefaultAppSecret As String = ""
-    ' NOTE: VB is case-insensitive — this must NOT be named "BaseUrl" or it would
-    ' collide with a local "baseUrl" and self-assign to Nothing.
     Private Const DefaultBaseUrl As String = "https://pwfauth.com"
     ' The version of THIS app, sent by "Check for an update".
-    Private Const AppVersion As String = "1.0.0"
+    Private Const AppVersion As String = "2.2.0"
 
     ' ── Status colors (semantic — used by the handlers, not the layout) ─────
-    Private Shared ReadOnly TextC As Color = Color.FromArgb(33, 37, 41)
-    Private Shared ReadOnly GreenC As Color = Color.FromArgb(25, 135, 84)
-    Private Shared ReadOnly RedC As Color = Color.FromArgb(220, 53, 69)
-    Private Shared ReadOnly MutedC As Color = Color.FromArgb(108, 117, 125)
+    Private Shared ReadOnly TextC As Color = Color.FromArgb(237, 237, 237)
+    Private Shared ReadOnly GreenC As Color = Color.FromArgb(60, 207, 145)
+    Private Shared ReadOnly RedC As Color = Color.FromArgb(255, 150, 150)
+    Private Shared ReadOnly MutedC As Color = Color.FromArgb(184, 184, 184)
 
     ' ── One client for the whole app ────────────────────────────────────────
     ' PwfClient holds the session (SessionId, LicenseKey) and runs the heartbeat,
-    ' so keep one instance. It is rebuilt only when the App Secret or Base URL
-    ' fields change.
+    ' so keep one instance until the app secret changes or the session ends.
     Private _client As PwfClient
     Private _clientSecret As String = ""
-    Private _clientUrl As String = ""
 
     Public Sub New()
         InitializeComponent()          ' from Form1.Designer.vb
@@ -55,16 +48,20 @@ Partial Public Class Form1
         ActiveControl = txtKey         ' start in the License key box
     End Sub
 
-    ' Show the settings configured before distribution,
-    ' show the device HWID, and greet the log.
     Private Sub InitRuntime()
-        txtSecret.Text = DefaultAppSecret
-        txtSecret.ReadOnly = True
+        BackColor = Color.FromArgb(10, 10, 10)
+        lblSubtitle.Text = "VB.NET  2.2.0     /     PWFAuth  1.11.1     /     Signed replies V2"
+        lblResetNote.Text = "Moving a license disconnects every linked device. The app’s cooldown applies."
+        txtSecret.Text = If(Environment.GetEnvironmentVariable("PWFAUTH_SECRET"), "").Trim()
+        Environment.SetEnvironmentVariable("PWFAUTH_SECRET", Nothing)
+        txtSecret.PlaceholderText = "Enter the 64-character app secret for this run"
         txtBaseUrl.Text = DefaultBaseUrl
         txtBaseUrl.ReadOnly = True
-        Dim hwid = HardwareId.Get()    ' the id PwfClient binds licenses to
-        lblHwid.Text = "HWID  " & hwid
-        LogLine("Ready. Device HWID = " & hwid)
+        For Each box In {txtKey, txtAccKey, txtResetKey, txtAccPass, txtNewPass, txtCurPass}
+            box.UseSystemPasswordChar = True
+        Next
+        BuildPortal()
+        LogLine("Ready. Use a test app and a test customer.")
     End Sub
 
     ' ── Convenience: select-all when the key box gains focus ────────────────
@@ -107,18 +104,10 @@ Partial Public Class Form1
         Await RunAsync(sender, "login",
             Async Function()
                 Dim client = GetClient()
-                If client.IsSignedIn Then Await client.LogoutAsync()   ' one session per client
+                If client.IsSignedIn Then LogLine("Sign out before switching users.") : Return
                 Dim r = Await client.LoginAsync(key)
                 If r.Success Then
-                    client.StartHeartbeat()
-                    Dim features = EnabledFeatures(r)
-                    lblSession.ForeColor = GreenC
-                    lblSession.Text = "Session " & client.SessionId & Environment.NewLine &
-                                      "Expires " & NotEmpty(Str(r, "user", "expires_at"), "never") &
-                                      If(Str(r, "seller", "name") <> "", "  ·  sold by " & Str(r, "seller", "name"), "") & Environment.NewLine &
-                                      "Heartbeat running every " & client.HeartbeatIntervalSeconds & "s" &
-                                      If(features <> "", Environment.NewLine & "Features: " & features, "")
-                    LogLine("[OK] login: session " & client.SessionId & " · heartbeat every " & client.HeartbeatIntervalSeconds & "s")
+                    SessionStarted(client, r, "License")
                 Else
                     lblSession.ForeColor = RedC
                     lblSession.Text = "Login refused: " & Reason(r)
@@ -148,9 +137,12 @@ Partial Public Class Form1
         If _client Is Nothing OrElse Not _client.IsSignedIn Then LogLine("!  No active session to log out.") : Return
         Await RunAsync(sender, "logout",
             Async Function()
-                Dim r = Await _client.LogoutAsync()
-                If r IsNot Nothing AndAlso r.Success Then LogLine("[OK] logout: session closed") Else LogLine("[--] logout: " & Reason(r))
-                ShowNoSession()
+                Try
+                    Dim r = Await _client.LogoutAsync()
+                    If r IsNot Nothing AndAlso r.Success Then LogLine("[OK] logout: session closed") Else LogLine("[--] logout: " & Reason(r))
+                Finally
+                    ShowNoSession()
+                End Try
             End Function)
     End Sub
 
@@ -158,9 +150,11 @@ Partial Public Class Form1
     ' maintenance, a password change — or the server could not be reached for
     ' several beats in a row. Raised on the UI thread (see OnLoginClick).
     Private Sub Client_SessionEnded(sender As Object, e As SessionEndedEventArgs)
+        If sender IsNot _client OrElse IsDisposed Then Return
+        ClearAccess()
         lblSession.ForeColor = RedC
-        lblSession.Text = "Session ended: " & e.Message & "  (" & e.ErrorCode & ")"
-        LogLine("[--] session ended by the server: " & e.Message & "  (" & e.ErrorCode & ")")
+        lblSession.Text = "Session ended: " & DescribeCode(e.ErrorCode)
+        LogLine(lblSession.Text)
     End Sub
 
     ' ═════════════════════════════════════════════════════════════════════════
@@ -169,12 +163,14 @@ Partial Public Class Form1
 
     ' FREE TRIAL — a trial key bound to this PC (if the app allows trials).
     Private Async Sub OnTrialClick(sender As Object, e As EventArgs) Handles btnTrial.Click
+        If _client IsNot Nothing AndAlso _client.IsSignedIn Then LogLine("Sign out before starting a trial.") : Return
         Await RunAsync(sender, "trial",
             Async Function()
                 Dim r = Await GetClient().CreateTrialAsync()
                 If r.Success Then
-                    LogLine("[OK] trial: key " & Str(r, "trial_key") & " (expires " & Str(r, "expires_at") & ")")
+                    LogLine("[OK] trial: key entered on Activation (expires " & Str(r, "expires_at") & ")")
                     txtKey.Text = Str(r, "trial_key")
+                    tabs.SelectedTab = tabActivation
                 Else
                     LogLine("[--] trial: " & Reason(r))
                 End If
@@ -185,17 +181,20 @@ Partial Public Class Form1
     ' to, so the next login binds it here. The app's cooldown applies (12 h by
     ' default), so a real app asks the customer first.
     Private Async Sub OnResetClick(sender As Object, e As EventArgs) Handles btnReset.Click
+        If _client IsNot Nothing AndAlso _client.IsSignedIn Then LogLine("Sign out before moving a license.") : Return
         Dim key = txtResetKey.Text.Trim()
         If key = "" Then LogLine("!  Enter the license key to move.") : Return
-        If MessageBox.Show(Me, "Move " & key & " to this computer?" & Environment.NewLine &
-                           "It stops working on the computer it is bound to now.",
-                           "Move license", MessageBoxButtons.YesNo, MessageBoxIcon.Question) <> DialogResult.Yes Then Return
+        If MessageBox.Show(Me, "Move this license here?" & Environment.NewLine &
+                           "This unlinks every device on the key. A cooldown may apply.",
+                           "Move license", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) <> DialogResult.Yes Then Return
         Await RunAsync(sender, "move-license",
             Async Function()
                 Dim r = Await GetClient().ResetHardwareIdAsync(key, txtResetReason.Text.Trim())
                 If r.Success Then
                     LogLine("[OK] move-license: " & Reason(r) & " Next move allowed: " & NotEmpty(Str(r, "next_reset_at"), "any time"))
                     txtKey.Text = key
+                    txtResetKey.Clear()
+                    tabs.SelectedTab = tabActivation
                 Else
                     LogLine("[--] move-license: " & Reason(r))
                 End If
@@ -208,12 +207,12 @@ Partial Public Class Form1
 
     ' REGISTER — create an end-user account (username / password).
     Private Async Sub OnRegisterClick(sender As Object, e As EventArgs) Handles btnRegister.Click
-        EnsureDemoUser()
+        If txtAccUser.Text.Trim() = "" OrElse txtAccPass.Text = "" Then LogLine("Enter your username and password.") : Return
         Await RunAsync(sender, "register",
             Async Function()
                 Dim r = Await GetClient().RegisterAccountAsync(txtAccUser.Text.Trim(), txtAccPass.Text, txtAccEmail.Text.Trim())
                 If r.Success Then
-                    LogLine("[OK] register: account '" & txtAccUser.Text.Trim() & "' created")
+                    LogLine("[OK] register: account created")
                 ElseIf r.ErrorCode = PwfErrorCodes.KeyRequired Then
                     LogLine("[--] register: " & Reason(r) & " — enter an unused key and use ""Register with the key"".")
                 Else
@@ -227,12 +226,12 @@ Partial Public Class Form1
     ' license key" in App Settings.
     Private Async Sub OnRegisterKeyClick(sender As Object, e As EventArgs) Handles btnRegisterKey.Click
         If txtAccKey.Text.Trim() = "" Then LogLine("!  Enter an unused license key first.") : Return
-        EnsureDemoUser()
+        If txtAccUser.Text.Trim() = "" OrElse txtAccPass.Text = "" Then LogLine("Enter your username and password.") : Return
         Await RunAsync(sender, "register-with-key",
             Async Function()
                 Dim r = Await GetClient().RegisterAccountWithKeyAsync(txtAccUser.Text.Trim(), txtAccPass.Text, txtAccKey.Text.Trim(), txtAccEmail.Text.Trim())
                 If r.Success Then
-                    LogLine("[OK] register-with-key: account '" & txtAccUser.Text.Trim() & "' created, expires " &
+                    LogLine("[OK] register-with-key: account created, expires " &
                             NotEmpty(Str(r, "user", "expires_at"), "never"))
                 Else
                     LogLine("[--] register-with-key: " & Reason(r))
@@ -244,18 +243,14 @@ Partial Public Class Form1
     ' exactly like a license login.
     Private Async Sub OnAccLoginClick(sender As Object, e As EventArgs) Handles btnAccLogin.Click
         If txtAccUser.Text.Trim() = "" Then LogLine("!  Enter (or register) a username first.") : Return
+        If txtAccPass.Text = "" Then LogLine("Enter your password.") : Return
         Await RunAsync(sender, "account-login",
             Async Function()
                 Dim client = GetClient()
-                If client.IsSignedIn Then Await client.LogoutAsync()   ' one session per client
+                If client.IsSignedIn Then LogLine("Sign out before switching users.") : Return
                 Dim r = Await client.AccountLoginAsync(txtAccUser.Text.Trim(), txtAccPass.Text)
                 If r.Success Then
-                    client.StartHeartbeat()
-                    lblSession.ForeColor = GreenC
-                    lblSession.Text = "Account " & txtAccUser.Text.Trim() & " · session " & client.SessionId & Environment.NewLine &
-                                      "Expires " & NotEmpty(Str(r, "user", "expires_at"), "never") & Environment.NewLine &
-                                      "Heartbeat running every " & client.HeartbeatIntervalSeconds & "s"
-                    LogLine("[OK] account-login: '" & txtAccUser.Text.Trim() & "' signed in, expires " & NotEmpty(Str(r, "user", "expires_at"), "never"))
+                    SessionStarted(client, r, "Account")
                 Else
                     LogLine("[--] account-login: " & Reason(r))
                 End If
@@ -267,6 +262,7 @@ Partial Public Class Form1
     Private Async Sub OnRedeemClick(sender As Object, e As EventArgs) Handles btnRedeem.Click
         If txtAccUser.Text.Trim() = "" Then LogLine("!  Enter the account username first.") : Return
         If txtAccKey.Text.Trim() = "" Then LogLine("!  Enter an unused license key first.") : Return
+        If txtAccPass.Text = "" Then LogLine("Enter your password.") : Return
         Await RunAsync(sender, "redeem",
             Async Function()
                 Dim r = Await GetClient().RedeemKeyAsync(txtAccUser.Text.Trim(), txtAccPass.Text, txtAccKey.Text.Trim())
@@ -282,12 +278,17 @@ Partial Public Class Form1
     ' heartbeat for it reports that through SessionEnded within one beat.
     Private Async Sub OnChangePassClick(sender As Object, e As EventArgs) Handles btnChangePass.Click
         If txtAccUser.Text.Trim() = "" Then LogLine("!  Enter the account username first.") : Return
+        If txtCurPass.Text = "" OrElse txtNewPass.Text = "" Then LogLine("Enter both passwords.") : Return
         Await RunAsync(sender, "change-password",
             Async Function()
                 Dim r = Await GetClient().ChangeAccountPasswordAsync(txtAccUser.Text.Trim(), txtCurPass.Text, txtNewPass.Text)
                 If r.Success Then
                     LogLine("[OK] change-password: password updated — every session of the account was signed out")
-                    txtAccPass.Text = txtNewPass.Text
+                    Try
+                        If _client.IsSignedIn Then Await _client.LogoutAsync()
+                    Finally
+                        ShowNoSession()
+                    End Try
                 Else
                     LogLine("[--] change-password: " & Reason(r))
                 End If
@@ -338,7 +339,7 @@ Partial Public Class Form1
     '  User variables
     ' ═════════════════════════════════════════════════════════════════════════
 
-    ' USER VARIABLES (PWFAuth 1.7.0) — small values kept on the server for the
+    ' USER VARIABLES — small values kept on the server for the
     ' signed-in key or account: settings, progress, flags. They follow the customer
     ' to another PC, and you see and edit them in your panel (Licences or Users →
     ' the side panel → Variables). A refusal (no session, a bad name, the limit of
@@ -351,6 +352,7 @@ Partial Public Class Form1
         Await RunVarsAsync(sender, "set-variable",
             Async Function()
                 Await _client.SetVariableAsync(name, value)
+                If Not _client.IsSignedIn Then Return
                 ShowVars("Saved  " & name & " = " & value, GreenC)
                 LogLine("[OK] set-variable: " & name)
             End Function)
@@ -361,14 +363,15 @@ Partial Public Class Form1
         If Not VarsReady(name) Then Return
         Await RunVarsAsync(sender, "get-variable",
             Async Function()
-                Dim value = Await _client.GetVariableAsync(name)    ' Nothing when never set
+                Dim value = Await _client.GetVariableAsync(name)
+                If Not _client.IsSignedIn Then Return    ' Nothing when never set
                 If value Is Nothing Then
                     ShowVars(name & " is not set for this customer.", MutedC)
                     LogLine("[OK] get-variable: " & name & " is not set")
                 Else
                     txtVarValue.Text = value
                     ShowVars(name & " = " & value, TextC)
-                    LogLine("[OK] get-variable: " & name & " = " & value)
+                    LogLine("[OK] variable retrieved")
                 End If
             End Function)
     End Sub
@@ -389,6 +392,7 @@ Partial Public Class Form1
         Await RunVarsAsync(sender, "list-variables",
             Async Function()
                 Dim all = Await _client.GetVariablesAsync()
+                If Not _client.IsSignedIn Then Return
                 Dim lines As New List(Of String)
                 For Each variable In all
                     lines.Add(variable.Key & " = " & variable.Value)
@@ -419,8 +423,8 @@ Partial Public Class Form1
                 Try
                     Await work()
                 Catch ex As PwfRefusedException
-                    ShowVars("Refused: " & ex.Message & "  (" & ex.ErrorCode & ")", RedC)
-                    LogLine("[--] " & name & ": " & ex.Message & "  (" & ex.ErrorCode & ")")
+                    ShowVars("Refused: " & DescribeCode(ex.ErrorCode), RedC)
+                    Throw
                 End Try
             End Function)
     End Function
@@ -434,63 +438,71 @@ Partial Public Class Form1
     '  Helpers
     ' ═════════════════════════════════════════════════════════════════════════
 
-    ' The client for the current settings; rebuilt when the App Secret or Base URL
-    ' changed. PwfClientOptions.Validate throws for an empty secret or a bad URL.
+    ' The endpoint is fixed. Reuse the client while the app secret is unchanged.
     Private Function GetClient() As PwfClient
-        Dim secret = DefaultAppSecret.Trim()
-        If secret = "" Then secret = DefaultAppSecret
-        Dim url = DefaultBaseUrl
-        If _client IsNot Nothing AndAlso secret = _clientSecret AndAlso url = _clientUrl Then Return _client
+        Dim secret = txtSecret.Text.Trim()
+        If _client IsNot Nothing AndAlso secret = _clientSecret Then Return _client
 
         If _client IsNot Nothing Then
             RemoveHandler _client.SessionEnded, AddressOf Client_SessionEnded
+            RemoveHandler _client.AddonsChanged, AddressOf AccessChanged
             _client.Dispose()          ' stops its heartbeat; the server ends the session on timeout
             _client = Nothing
-            ShowNoSession()
             LogLine("Settings changed — started a new client.")
         End If
-        Dim created As New PwfClient(New PwfClientOptions With {.AppSecret = secret, .BaseUrl = url})
+        Dim created As New PwfClient(New PwfClientOptions With {.AppSecret = secret, .BaseUrl = DefaultBaseUrl})
         AddHandler created.SessionEnded, AddressOf Client_SessionEnded
+        AddHandler created.AddonsChanged, AddressOf AccessChanged
         _client = created
         _clientSecret = secret
-        _clientUrl = url
         Return created
     End Function
 
-    ' Runs one button's work: disables the button meanwhile and logs any error.
+    Private busy As Boolean
+    Private exitPending As Boolean
+
     Private Async Function RunAsync(sender As Object, name As String, work As Func(Of Task)) As Task
-        Dim b = DirectCast(sender, Button)
-        b.Enabled = False
+        If busy Then Return
+        If Not System.Text.RegularExpressions.Regex.IsMatch(txtSecret.Text.Trim(), "\A[0-9a-fA-F]{64}\z") Then
+            LogLine("Enter the 64 hexadecimal characters from App settings.")
+            Return
+        End If
+        busy = True
+        tabs.Enabled = False
+        txtSecret.ReadOnly = True
         Try
             Await work()
+        Catch ex As PwfRefusedException
+            LogLine(name & ": " & DescribeCode(ex.ErrorCode))
+            If (PwfErrorCodes.EndsSession(ex.ErrorCode) OrElse ex.ErrorCode = "CLIENT_TOO_OLD") AndAlso _client IsNot Nothing Then
+                _client.Dispose()
+                _client = Nothing
+                ShowNoSession()
+            End If
+        Catch ex As PwfSecurityException
+            LogLine("The reply or file could not be verified. Operation stopped.")
+        Catch ex As PwfHardwareIdException
+            LogLine("No stable device ID is available on this PC.")
+        Catch ex As PwfCryptoException
+            LogLine("Could not verify the encrypted reply. Check your app secret.")
         Catch ex As PwfHttpException When ex.StatusCode = 401
-            LogLine("[!!] " & name & ": the App Secret was refused (HTTP 401) — copy it again from App Settings.")
-        Catch ex As PwfException
-            ' No usable reply, a reply that failed verification, or an unencrypted
-            ' "success" that did not come from the license server.
-            LogLine("[!!] " & name & ": " & ex.Message)
-        Catch ex As HttpRequestException
-            LogLine("[!!] " & name & ": cannot reach the server — " & ex.Message)
-        Catch ex As ArgumentException
-            LogLine("[!!] " & name & ": " & ex.Message)   ' e.g. an empty App Secret
+            LogLine("App secret refused. Check App settings.")
+        Catch ex As IO.IOException
+            LogLine("Could not save the file. Check disk space and permissions.")
+        Catch ex As Exception
+            LogLine(name & " failed. Check the connection, app settings and file permissions.")
         Finally
-            b.Enabled = True
+            busy = False
+            tabs.Enabled = True
+            txtSecret.ReadOnly = _client IsNot Nothing AndAlso _client.IsSignedIn
+            If exitPending Then BeginInvoke(New Action(AddressOf Close))
         End Try
     End Function
 
-    ' Auto-fill a throwaway account when the user left the fields blank, so the
-    ' demo works with a single click (and never collides with an existing user).
-    Private Sub EnsureDemoUser()
-        If txtAccUser.Text.Trim() = "" Then txtAccUser.Text = "demo_" & DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString()
-        If txtAccPass.Text = "" Then txtAccPass.Text = "DemoPass!123456"
-        If txtAccEmail.Text.Trim() = "" Then txtAccEmail.Text = txtAccUser.Text.Trim() & "@example.com"
-        If txtCurPass.Text = "" Then txtCurPass.Text = txtAccPass.Text
-        If txtNewPass.Text = "" Then txtNewPass.Text = "DemoPass!654321"
-    End Sub
-
     Private Sub ShowNoSession()
+        ClearAccess()
         lblSession.ForeColor = MutedC
-        lblSession.Text = "No session — Check a key, then Login to open one."
+        lblSession.Text = "Signed out. Check a key or sign in to start a session."
     End Sub
 
     ' A value from the reply, following nested objects: Str(r, "app", "name").
@@ -525,12 +537,11 @@ Partial Public Class Form1
         Return If(String.IsNullOrEmpty(value), fallback, value)
     End Function
 
-    ' The reply's message (safe to show the user) plus its error code.
+    ' Keep raw messages out of the activity log.
     Private Shared Function Reason(r As PwfResponse) As String
         If r Is Nothing Then Return "no reply"
-        Dim text = NotEmpty(r.Message, "unknown error")
-        If Not String.IsNullOrEmpty(r.ErrorCode) Then text &= "  (" & r.ErrorCode & ")"
-        Return text
+        If r.Success Then Return "Completed"
+        Return DescribeCode(r.ErrorCode)
     End Function
 
     Private Sub LogLine(msg As String)
@@ -540,11 +551,17 @@ Partial Public Class Form1
     ' Closing the window: end the session now instead of letting the server time
     ' it out. Task.Run keeps the wait off the UI thread's context.
     Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
+        If busy Then
+            exitPending = True
+            e.Cancel = True
+            Return
+        End If
         MyBase.OnFormClosing(e)
         If _client IsNot Nothing Then
             Dim client = _client
             _client = Nothing
             RemoveHandler client.SessionEnded, AddressOf Client_SessionEnded
+            RemoveHandler client.AddonsChanged, AddressOf AccessChanged
             Try
                 If client.IsSignedIn Then Task.Run(Function() client.LogoutAsync()).Wait(TimeSpan.FromSeconds(3))
             Catch ex As AggregateException

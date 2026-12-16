@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <Version>2.2.0</Version>
     <OutputType>Exe</OutputType>
     <TargetFramework>net481</TargetFramework>
     <LangVersion>7.3</LangVersion>
@@ -16,7 +17,7 @@
 
   <ItemGroup>
     <!-- The official PWF Auth client: https://www.nuget.org/packages/PWFAuth (netstandard2.0) -->
-    <PackageReference Include="PWFAuth" Version="1.7.0" />
+    <PackageReference Include="PWFAuth" Version="[1.11.1]" />
     <!-- Build-only: lets net481 build even without the local targeting pack. -->
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
   </ItemGroup>

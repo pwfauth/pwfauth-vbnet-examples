@@ -16,3 +16,7 @@ Thumbs.db
 *.rar
 *.zip
 *.7z
+
+.env
+.env.*
+*.user.config
